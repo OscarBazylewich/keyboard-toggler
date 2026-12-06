@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.0 — 2026-12-06
 
 - **The Interception driver attaches only to the internal laptop keyboard.** Setup removes the
   class filters for keyboards and mice, and attaches `keyboard.sys` only to the internal laptop
