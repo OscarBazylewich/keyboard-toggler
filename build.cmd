@@ -16,12 +16,11 @@ rem 2. The tray app. The installer uses the same UI files (src\ui).
 "%CSC%" /nologo /target:winexe /platform:x64 /optimize+ /win32icon:build\app.ico /win32manifest:src\app.manifest %REFS% ^
   /out:build\KeyboardToggler.exe src\*.cs src\ui\*.cs || exit /b 1
 
-rem 3. The installer. It contains the app and the Interception driver files.
+rem 3. The installer. It contains the app and the Interception driver installer.
 "%CSC%" /nologo /target:winexe /platform:x64 /optimize+ /win32icon:build\app.ico /win32manifest:setup\setup.manifest %REFS% ^
   /resource:build\KeyboardToggler.exe,KeyboardToggler.exe ^
-  /resource:vendor\interception.dll,interception.dll ^
   /resource:vendor\install-interception.exe,install-interception.exe ^
   /resource:vendor\Interception-LGPL-3.0.txt,Interception-LGPL-3.0.txt ^
-  /out:dist\KeyboardToggler-Setup.exe setup\Setup.cs src\ui\*.cs || exit /b 1
+  /out:dist\KeyboardToggler-Setup.exe setup\Setup.cs src\Devices.cs src\ui\*.cs || exit /b 1
 
 echo build.cmd made dist\KeyboardToggler-Setup.exe

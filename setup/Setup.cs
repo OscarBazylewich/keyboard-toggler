@@ -11,6 +11,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using KeyboardToggler;
 using KeyboardToggler.Ui;
 using Microsoft.Win32;
 
@@ -29,7 +30,13 @@ namespace KeyboardTogglerSetup
         public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "KeyboardToggler");
         public static readonly string AppExe = Path.Combine(Dir, "KeyboardToggler.exe");
         public static readonly string Shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Keyboard Toggler.lnk");
-        static readonly string[] Payload = { "KeyboardToggler.exe", "interception.dll", "install-interception.exe", "Interception-LGPL-3.0.txt" };
+        static readonly string[] Payload = { "KeyboardToggler.exe", "install-interception.exe", "Interception-LGPL-3.0.txt" };
+
+        const string MouseClassGuid = "{4d36e96f-e325-11ce-bfc1-08002be10318}";
+        const string KeyboardClassGuid = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
+        const string MouseClassKey = @"SYSTEM\CurrentControlSet\Control\Class\" + MouseClassGuid;
+        const string KeyboardClassKey = @"SYSTEM\CurrentControlSet\Control\Class\" + KeyboardClassGuid;
+        const string ScopedDevicesValue = "ScopedDevices";
 
         public const string ArmMessage = "You cannot install Keyboard Toggler on Windows on Arm.\n\n" +
             "Keyboard Toggler uses the Interception driver. This driver is only for Intel and AMD (x64) PCs. Windows cannot load it on this PC. " +
@@ -106,7 +113,7 @@ namespace KeyboardTogglerSetup
                 using (var dst = File.Create(Path.Combine(Dir, name)))
                     src.CopyTo(dst);
             File.Copy(Application.ExecutablePath, Path.Combine(Dir, "Uninstall.exe"), true);
-            foreach (string old in new[] { "install.cmd", "uninstall.cmd" })
+            foreach (string old in new[] { "install.cmd", "uninstall.cmd", "interception.dll" })
                 try { File.Delete(Path.Combine(Dir, old)); } catch { }
 
             bool restart = false;
@@ -117,6 +124,11 @@ namespace KeyboardTogglerSetup
                 if (!DriverInstalled()) throw new Exception("Setup cannot install the Interception driver:\n\n" + output);
                 restart = true;
             }
+
+            progress("Setup sets the driver to operate only on the laptop keyboard...");
+            string[] scopedIds;
+            if (ScopeDriverToInternalKeyboards(out scopedIds))
+                restart = true;
 
             progress("Setup adds Keyboard Toggler to the Start menu...");
             CreateShortcut(Shortcut, AppExe, "Deactivate the laptop keyboard while you use an external keyboard");
@@ -136,6 +148,8 @@ namespace KeyboardTogglerSetup
                 k.SetValue("EstimatedSize", (int)(new DirectoryInfo(Dir).GetFiles().Sum(f => f.Length) / 1024), RegistryValueKind.DWord);
                 k.SetValue("NoModify", 1, RegistryValueKind.DWord);
                 k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                if (scopedIds.Length > 0) k.SetValue(ScopedDevicesValue, scopedIds, RegistryValueKind.MultiString);
+                else k.DeleteValue(ScopedDevicesValue, false);
             }
 
             progress("Setup sets Keyboard Toggler to start when you sign in...");
@@ -159,6 +173,269 @@ namespace KeyboardTogglerSetup
         }
 
         public static void DeleteLogonTask() { string o; RunHidden(SystemTool("schtasks.exe"), "/delete /f /tn KeyboardToggler", out o); }
+
+        // ---- Interception filter scoping (internal keyboards only, no mouse filter) ----
+        // install-interception.exe attaches "keyboard" and "mouse" to the global Keyboard and Mouse classes.
+        // Because Interception holds at most 10 slots per class and does not reuse slots on USB reconnects,
+        // global filters can lock out USB mice and keyboards until Windows restarts.
+        // Scoping "keyboard" only to internal laptop keyboards (and removing "mouse" completely) prevents
+        // external USB/Bluetooth peripherals from ever passing through the Interception driver.
+
+        static bool IsPs2KeyboardId(string hwid)
+        {
+            if (string.IsNullOrEmpty(hwid)) return false;
+            string s = hwid.ToUpperInvariant();
+            return s.StartsWith("ACPI\\") || s.Contains("PNP0303") || s.Contains("MSFT0001");
+        }
+
+        static List<string> InternalKeyboardInstanceIds()
+        {
+            var present = Devices.PresentKeyboards();
+            var ids = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var d in present)
+                if (d.Internal && !string.IsNullOrEmpty(d.InstanceId) && seen.Add(d.InstanceId))
+                    ids.Add(d.InstanceId);
+            if (ids.Count == 0)
+            {
+                foreach (var d in present)
+                    if (IsPs2KeyboardId(d.HardwareId) && !string.IsNullOrEmpty(d.InstanceId) && seen.Add(d.InstanceId))
+                        ids.Add(d.InstanceId);
+            }
+            return ids;
+        }
+
+        static bool HasFilter(string keyPath, string filterName)
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(keyPath))
+            {
+                if (k == null) return false;
+                var vals = k.GetValue("UpperFilters") as string[];
+                return vals != null && vals.Any(v => string.Equals(v, filterName, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        static bool RemoveClassFilter(string keyPath, string filterName, string requiredFilter)
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(keyPath, true))
+            {
+                if (k == null) return false;
+                var cur = k.GetValue("UpperFilters") as string[];
+                if (cur == null || !cur.Any(v => string.Equals(v, filterName, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                var next = cur.Where(v => !string.IsNullOrEmpty(v) && !string.Equals(v, filterName, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (!string.IsNullOrEmpty(requiredFilter) && !next.Any(v => string.Equals(v, requiredFilter, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                k.SetValue("UpperFilters", next, RegistryValueKind.MultiString);
+                return true;
+            }
+        }
+
+        static bool AddDeviceFilter(string instanceId, string filterName)
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + instanceId, true))
+            {
+                if (k == null) return false;
+                var cur = k.GetValue("UpperFilters") as string[] ?? new string[0];
+                if (cur.Any(v => string.Equals(v, filterName, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                var next = cur.Where(v => !string.IsNullOrEmpty(v)).Concat(new[] { filterName }).ToArray();
+                k.SetValue("UpperFilters", next, RegistryValueKind.MultiString);
+                return true;
+            }
+        }
+
+        static bool RemoveDeviceFilter(string instanceId, string filterName)
+        {
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + instanceId, true))
+                {
+                    if (k == null) return false;
+                    var cur = k.GetValue("UpperFilters") as string[];
+                    if (cur == null || !cur.Any(v => string.Equals(v, filterName, StringComparison.OrdinalIgnoreCase)))
+                        return false;
+                    var next = cur.Where(v => !string.IsNullOrEmpty(v) && !string.Equals(v, filterName, StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (next.Length == 0) k.DeleteValue("UpperFilters", false);
+                    else k.SetValue("UpperFilters", next, RegistryValueKind.MultiString);
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        static bool HasAnyDeviceFilter(string classGuid, string filterName)
+        {
+            try
+            {
+                using (var enumKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum"))
+                {
+                    if (enumKey == null) return false;
+                    foreach (string bus in enumKey.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (var busKey = enumKey.OpenSubKey(bus))
+                            {
+                                if (busKey == null) continue;
+                                foreach (string dev in busKey.GetSubKeyNames())
+                                {
+                                    using (var devKey = busKey.OpenSubKey(dev))
+                                    {
+                                        if (devKey == null) continue;
+                                        foreach (string inst in devKey.GetSubKeyNames())
+                                        {
+                                            using (var instKey = devKey.OpenSubKey(inst))
+                                            {
+                                                if (instKey == null) continue;
+                                                string cg = instKey.GetValue("ClassGUID") as string;
+                                                if (!string.Equals(cg, classGuid, StringComparison.OrdinalIgnoreCase)) continue;
+                                                var vals = instKey.GetValue("UpperFilters") as string[];
+                                                if (vals != null && vals.Any(v => string.Equals(v, filterName, StringComparison.OrdinalIgnoreCase)))
+                                                    return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static string[] ReadRecordedScopedDevices()
+        {
+            try
+            {
+                using (var u = Registry.LocalMachine.OpenSubKey(UninstallKey))
+                    return u == null ? new string[0] : (u.GetValue(ScopedDevicesValue) as string[] ?? new string[0]);
+            }
+            catch { return new string[0]; }
+        }
+
+        static bool CleanDeviceFilters(bool cleanKeyboard, bool cleanMouse)
+        {
+            bool changed = false;
+            if (cleanKeyboard)
+            {
+                foreach (string id in ReadRecordedScopedDevices())
+                    if (!string.IsNullOrEmpty(id)) changed |= RemoveDeviceFilter(id, "keyboard");
+            }
+
+            try
+            {
+                using (var enumKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum"))
+                {
+                    if (enumKey == null) return changed;
+                    foreach (string bus in enumKey.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (var busKey = enumKey.OpenSubKey(bus))
+                            {
+                                if (busKey == null) continue;
+                                foreach (string dev in busKey.GetSubKeyNames())
+                                {
+                                    using (var devKey = busKey.OpenSubKey(dev))
+                                    {
+                                        if (devKey == null) continue;
+                                        foreach (string inst in devKey.GetSubKeyNames())
+                                        {
+                                            string cg;
+                                            bool hasTarget = false;
+                                            using (var instKey = devKey.OpenSubKey(inst))
+                                            {
+                                                if (instKey == null) continue;
+                                                cg = instKey.GetValue("ClassGUID") as string;
+                                                var vals = instKey.GetValue("UpperFilters") as string[];
+                                                if (vals == null) continue;
+                                                if (cleanKeyboard && string.Equals(cg, KeyboardClassGuid, StringComparison.OrdinalIgnoreCase)
+                                                    && vals.Any(v => string.Equals(v, "keyboard", StringComparison.OrdinalIgnoreCase)))
+                                                    hasTarget = true;
+                                                if (cleanMouse && string.Equals(cg, MouseClassGuid, StringComparison.OrdinalIgnoreCase)
+                                                    && vals.Any(v => string.Equals(v, "mouse", StringComparison.OrdinalIgnoreCase)))
+                                                    hasTarget = true;
+                                            }
+                                            if (!hasTarget) continue;
+                                            string fullId = bus + "\\" + dev + "\\" + inst;
+                                            if (cleanKeyboard && string.Equals(cg, KeyboardClassGuid, StringComparison.OrdinalIgnoreCase))
+                                                changed |= RemoveDeviceFilter(fullId, "keyboard");
+                                            if (cleanMouse && string.Equals(cg, MouseClassGuid, StringComparison.OrdinalIgnoreCase))
+                                                changed |= RemoveDeviceFilter(fullId, "mouse");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return changed;
+        }
+
+        public static bool NeedsDriverScoping()
+        {
+            if (HasFilter(MouseClassKey, "mouse") || HasAnyDeviceFilter(MouseClassGuid, "mouse"))
+                return true;
+            var internalIds = InternalKeyboardInstanceIds();
+            if (internalIds.Count == 0) return false;
+            if (HasFilter(KeyboardClassKey, "keyboard")) return true;
+            foreach (string id in internalIds)
+                if (!HasFilter(@"SYSTEM\CurrentControlSet\Enum\" + id, "keyboard"))
+                    return true;
+            return false;
+        }
+
+        public static bool ScopeDriverToInternalKeyboards(out string[] scopedIds)
+        {
+            bool changed = false;
+            changed |= RemoveClassFilter(MouseClassKey, "mouse", "mouclass");
+            changed |= CleanDeviceFilters(false, true);
+
+            var internalIds = InternalKeyboardInstanceIds();
+            var attached = new List<string>();
+            foreach (string id in internalIds)
+            {
+                try
+                {
+                    if (AddDeviceFilter(id, "keyboard")) changed = true;
+                    if (HasFilter(@"SYSTEM\CurrentControlSet\Enum\" + id, "keyboard")) attached.Add(id);
+                }
+                catch { }
+            }
+
+            // Clean any previously recorded device-level filters that are no longer in the current internal set.
+            var attachedSet = new HashSet<string>(attached, StringComparer.OrdinalIgnoreCase);
+            foreach (string prev in ReadRecordedScopedDevices())
+                if (!string.IsNullOrEmpty(prev) && !attachedSet.Contains(prev))
+                    changed |= RemoveDeviceFilter(prev, "keyboard");
+
+            // Remove the global keyboard class filter only when every internal keyboard has the device-level filter.
+            if (internalIds.Count > 0 && attached.Count == internalIds.Count)
+                changed |= RemoveClassFilter(KeyboardClassKey, "keyboard", "kbdclass");
+
+            scopedIds = attached.ToArray();
+            return changed;
+        }
+
+        public static bool CleanAllScopedFilters()
+        {
+            bool changed = CleanDeviceFilters(true, true);
+            changed |= RemoveClassFilter(MouseClassKey, "mouse", "mouclass");
+            changed |= RemoveClassFilter(KeyboardClassKey, "keyboard", "kbdclass");
+            return changed;
+        }
+
+        public static bool AnyDeviceFilterRemains()
+        {
+            return HasAnyDeviceFilter(KeyboardClassGuid, "keyboard") || HasAnyDeviceFilter(MouseClassGuid, "mouse");
+        }
 
         // After v1.x (NSIS, device-disable), these items can stay on the PC: two scheduled tasks, files in ProgramData,
         // other files and Start menu .lnk files. If v1 deactivated a keyboard, state.json records it.
@@ -265,7 +542,7 @@ namespace KeyboardTogglerSetup
             primary.Click += (s, e) => OnPrimary();
             secondary.Click += (s, e) => OnSecondary();
 
-            bool installed = File.Exists(Setup.AppExe), restartNote = !Setup.DriverInstalled();
+            bool installed = File.Exists(Setup.AppExe), restartNote = !Setup.DriverInstalled() || Setup.NeedsDriverScoping();
             if (Setup.IsArm64()) ShowArm();
             else ShowWelcome(installed, restartNote);
         }
@@ -608,8 +885,17 @@ namespace KeyboardTogglerSetup
             using (var k = Registry.CurrentUser.OpenSubKey(Setup.ApprovedKey, true)) if (k != null) k.DeleteValue("KeyboardToggler", false);
             Setup.RemoveV1();
 
-            bool driverRemoved = false;
+            bool driverRemoved = Setup.CleanAllScopedFilters();
+            bool filterRemains = Setup.AnyDeviceFilterRemains();
             string tool = Path.Combine(Setup.Dir, "install-interception.exe");
+            if (filterRemains)
+            {
+                // Do not delete keyboard.sys or mouse.sys while a device key still references them.
+                if (!quiet)
+                    Notice.Show(null, NoticeKind.Error, "Cannot remove the Interception driver",
+                        "Windows did not let Uninstall clear a device filter entry. The Interception driver stays installed to keep your keyboard operating. Try Uninstall again as an administrator.", "OK");
+                return;
+            }
             if (Setup.DriverInstalled() && File.Exists(tool))
             {
                 Setup.RunDriverTool(tool, "/uninstall");

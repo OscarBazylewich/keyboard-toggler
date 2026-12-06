@@ -16,6 +16,7 @@ namespace KeyboardToggler
         public string HardwareId;   // the window shows it, for example HID\VID_3434&PID_D030&MI_02&Col01
         public bool BuiltIn;        // Windows identifies the keyboard as a part of the computer
         public bool SwitchedOff;    // Keyboard Toggler deactivates it with the laptop keyboard (the selection at this time)
+        public bool CanSwitchOff = true; // true if the Interception driver is attached to this keyboard
         public bool TypedOn;        // the app saw that you typed on it (thus it is your external keyboard)
     }
 
@@ -199,7 +200,15 @@ namespace KeyboardToggler
                 scroller.AutoScrollPosition = new Point(0, scrollY);   // if the list is shorter, WinForms decreases this value as necessary
 
                 if (focusGone)
-                    ActiveControl = cards.Count == 0 ? (Control)close : cards[Math.Min(focusedIndex, cards.Count - 1)].Toggle;
+                {
+                    Control nextFocus = close;
+                    for (int i = Math.Min(focusedIndex, cards.Count - 1); i >= 0; i--)
+                        if (cards[i].Toggle.Enabled) { nextFocus = cards[i].Toggle; break; }
+                    if (nextFocus == close)
+                        for (int i = Math.Min(focusedIndex, cards.Count - 1) + 1; i < cards.Count; i++)
+                            if (cards[i].Toggle.Enabled) { nextFocus = cards[i].Toggle; break; }
+                    ActiveControl = nextFocus;
+                }
                 KeepOnScreen();
             }
             finally { updating = false; }
@@ -362,6 +371,8 @@ namespace KeyboardToggler
                 hasBuiltIn = info.BuiltIn;
                 hasTypedOn = info.TypedOn;
                 Toggle.Checked = info.SwitchedOff;
+                Toggle.Enabled = info.CanSwitchOff;
+                Toggle.TabStop = info.CanSwitchOff;
                 Toggle.AccessibleName = "Deactivate " + name.Text;
                 Toggle.AccessibleDescription = (hasBuiltIn ? "Internal. " : "") + (hasTypedOn ? "Your external keyboard. " : "") + id.Text;
                 GlyphOff = keyboardIsOff && info.SwitchedOff;

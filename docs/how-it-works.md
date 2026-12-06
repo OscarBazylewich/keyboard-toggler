@@ -29,13 +29,20 @@ with the usual methods:
 
 ## The Keyboard Toggler method
 
-Keyboard Toggler uses the [Interception](https://github.com/oblitum/Interception) filter driver.
-When you deactivate the laptop keyboard, the app tells the driver to send the keystrokes of **only
-that one device** to the app. The app discards these keystrokes. Other keyboards do not go through
-the app. Thus, if the app does not operate correctly, your external keyboard continues to operate.
+Keyboard Toggler uses the [Interception](https://github.com/oblitum/Interception) keyboard filter
+driver (`keyboard.sys`). The standard Interception installer attaches filter drivers to all
+keyboards and mice. Interception has a limit of 10 devices for each type. If USB devices disconnect
+and connect many times, that limit can stop USB mice and keyboards until you start Windows again.
 
-When the app stops, the driver automatically lets all keystrokes go through again. Keyboard Toggler
-does not change the condition of a device. Thus, each device stays in its initial condition.
+To prevent this problem, Setup removes the class filters for keyboards and mice. Setup then attaches
+`keyboard.sys` as a device-level upper filter **only** on the internal laptop keyboard. Keyboard
+Toggler opens only the keyboard driver handles (`\\.\interception00` to `09`). Thus, `mouse.sys`
+does not attach to a mouse or touchpad. External keyboards and mice send input directly to Windows.
+
+When you deactivate the laptop keyboard, the app tells the driver to send the keystrokes of **only
+that one device** to the app. The app discards these keystrokes. If the app stops or an error
+occurs, the driver automatically lets all keystrokes go through again. Keyboard Toggler does not
+change the condition of a device. Thus, each device stays in its initial condition.
 
 While the laptop keyboard is off, the app continues to monitor the keystrokes of that keyboard for
 the shortcut. Thus, you can type the shortcut on the laptop keyboard to activate that keyboard again.

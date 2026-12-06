@@ -30,8 +30,8 @@ We made Keyboard Toggler for an ASUS TUF A16 (FA607PV) with Windows 11. We did t
 - Setup has no code signature. Thus, Windows can show the message *"Windows protected your PC"*.
   If Windows shows this message, click **More info → Run anyway**. You can compare the SHA-256 of
   the downloaded file with the SHA-256 in the release notes.
-- If you update from a previous 2.x version, Keyboard Toggler keeps your adjustments. It is not
-  necessary to start Windows again.
+- If you update from a previous 2.x version, Keyboard Toggler keeps your adjustments. If Setup
+  changes the driver filters, Setup tells you to start Windows again.
 
 ## Use Keyboard Toggler
 
@@ -71,8 +71,9 @@ change this selection, do these steps:
 If you select **Deactivate** for a keyboard, Keyboard Toggler deactivates that keyboard with the
 laptop keyboard. **Set to automatic** cancels your changes.
 
-Some laptops have one more internal device for the Fn keys and the media keys. If you want to
-deactivate these keys also, select **Deactivate** for that device.
+Some laptops have one more internal device for the Fn keys and the media keys. If the driver
+attaches to that device, you can select **Deactivate** for it. External keyboards do not use the
+Interception driver, so their **Deactivate** control stays off.
 
 ## Safety
 
@@ -92,14 +93,16 @@ If no external keyboard is connected, Keyboard Toggler does not deactivate the l
 
 - **Laptop keyboards:** Keyboard Toggler finds PS/2, I2C and internal USB laptop keyboards. It is not
   necessary for you to select them. Until this time, we did tests only on a PS/2 laptop keyboard.
-  If Keyboard Toggler does not find your laptop keyboard, select **Deactivate** for it in the
-  **Keyboards…** window. To open this window, right-click the tray icon. Then select **Keyboards…**.
+  If Keyboard Toggler does not find your laptop keyboard, open the **Keyboards…** window from the
+  tray menu and examine the connected keyboards.
 - **Games with anti-cheat software:** Some anti-cheat systems do not accept input filter drivers.
-  In a test that we did, Valorant (Riot Vanguard) started correctly. We did not do a test of a full match.
-  If you have a problem with a game, uninstall Keyboard Toggler.
-- **If you connect keyboards many times:** The Interception driver can record a maximum of 10
-  keyboards. If you connect and disconnect keyboards a very large number of times, the driver possibly
-  cannot find new keyboards. In this condition, start Windows again.
+  This can occur when the driver attaches only to the laptop keyboard. In a test that we did,
+  Valorant (Riot Vanguard) started correctly. We did not do a test of a full match. If you have a
+  problem with a game, uninstall Keyboard Toggler.
+- **USB docks, mice and external keyboards:** Setup attaches the Interception keyboard driver only
+  to the internal laptop keyboard. Setup removes the mouse filter driver from all mice. External USB
+  and Bluetooth keyboards and mice do not go through Interception. Thus, USB disconnects and dock
+  reconnects do not reach the 10-device limit of Interception.
 
 ## If you have a problem
 

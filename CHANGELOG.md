@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **The Interception driver attaches only to the internal laptop keyboard.** Setup removes the
+  class filters for keyboards and mice, and attaches `keyboard.sys` only to the internal laptop
+  keyboard. Keyboard Toggler opens the keyboard handles (`\\.\interception00` to `09`) directly and
+  does not use `interception.dll` or `mouse.sys`. External USB and Bluetooth mice and keyboards do
+  not go through Interception, so disconnects do not reach the 10-device limit of Interception.
+  Uninstall removes all device-level filters before it removes the driver.
+- **Internal touchpads do not register as external keyboards.** Keyboard Toggler ignores keystrokes
+  from internal devices such as touchpads when it records external keyboards.
 - **Simplified Technical English.** The text in the app, in Setup and in the log uses ASD-STE100
   Simplified Technical English (STE). Thus, the text is easy to read. These labels have new names:
   - **Change shortcut…** → **Change the shortcut…**

@@ -180,7 +180,8 @@ namespace KeyboardToggler
             }
             int n;
             var present = Devices.PresentKeyboards();
-            try { n = blocker.Start(id => IsTarget(id, present)); }
+            var filtered = FilteredHardwareIds();
+            try { n = blocker.Start(id => IsTarget(id, present, filtered)); }
             catch (Exception ex)
             {
                 Log.Write("cannot deactivate the laptop keyboard: " + ex);
@@ -274,17 +275,25 @@ namespace KeyboardToggler
             return !known && Blocker.IsPs2KeyboardId(hardwareId);
         }
 
-        bool IsTarget(string hardwareId, List<KeyboardDevice> present)
+        HashSet<string> FilteredHardwareIds()
         {
+            return blocker == null ? null : new HashSet<string>(blocker.Keyboards().Values, StringComparer.OrdinalIgnoreCase);
+        }
+
+        bool IsTarget(string hardwareId, List<KeyboardDevice> present, HashSet<string> filtered)
+        {
+            if (filtered != null && !filtered.Contains(hardwareId)) return false;
             if (forceOn.Contains(hardwareId)) return true;
             if (forceOff.Contains(hardwareId)) return false;
             return AutoBuiltIn(hardwareId, present);
         }
 
-        bool IsTarget(string hardwareId) { return IsTarget(hardwareId, Devices.PresentKeyboards()); }
+        bool IsTarget(string hardwareId) { return IsTarget(hardwareId, Devices.PresentKeyboards(), FilteredHardwareIds()); }
 
         void SetTarget(string hardwareId, bool on)
         {
+            var filtered = FilteredHardwareIds();
+            if (on && filtered != null && !filtered.Contains(hardwareId)) return;
             forceOn.Remove(hardwareId); forceOff.Remove(hardwareId);
             if (on != AutoBuiltIn(hardwareId, Devices.PresentKeyboards())) (on ? forceOn : forceOff).Add(hardwareId);
             Log.Write((on ? "deactivate with the laptop keyboard: " : "do not deactivate: ") + hardwareId);
@@ -305,7 +314,8 @@ namespace KeyboardToggler
             if (!Off) return;
             blocker.Stop();
             var present = Devices.PresentKeyboards();
-            if (blocker.Start(id => IsTarget(id, present)) == 0)
+            var filtered = FilteredHardwareIds();
+            if (blocker.Start(id => IsTarget(id, present, filtered)) == 0)
             {
                 Log.Write("the laptop keyboard is ON (cause: no keyboard is selected)");
                 if (prompt != null) { var p = prompt; prompt = null; p.Kept = true; p.Close(); }
@@ -329,16 +339,19 @@ namespace KeyboardToggler
         List<KeyboardInfo> IKeyboardHost.Keyboards()
         {
             var present = Devices.PresentKeyboards();
+            var filtered = FilteredHardwareIds();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var list = new List<KeyboardInfo>();
             foreach (var d in present.OrderBy(d => d.Internal ? 0 : 1).ThenBy(d => d.Name))
             {
                 if (!seen.Add(d.HardwareId)) continue;
-                bool target = IsTarget(d.HardwareId, present);
+                bool canSwitchOff = filtered == null || filtered.Contains(d.HardwareId);
+                bool target = IsTarget(d.HardwareId, present, filtered);
                 list.Add(new KeyboardInfo
                 {
                     Key = d.HardwareId, Name = d.Name, HardwareId = Revision.Replace(d.HardwareId, ""),
-                    BuiltIn = d.Internal, SwitchedOff = target, TypedOn = !target && IsLearned(d.HardwareId),
+                    BuiltIn = d.Internal, SwitchedOff = target, CanSwitchOff = canSwitchOff,
+                    TypedOn = !target && (!d.Internal || forceOff.Contains(d.HardwareId)) && IsLearned(d.HardwareId),
                 });
             }
             return list;
@@ -383,7 +396,7 @@ namespace KeyboardToggler
             if (!rawDevices.TryGetValue(deviceName, out d))
             {
                 d = Devices.Describe(Devices.InstanceIdFromInterfacePath(deviceName));
-                if (d != null && IsTarget(d.HardwareId)) d = null;
+                if (d != null && (IsTarget(d.HardwareId) || (d.Internal && !forceOff.Contains(d.HardwareId)))) d = null;
                 rawDevices[deviceName] = d;
             }
             if (d == null) return;
@@ -398,7 +411,10 @@ namespace KeyboardToggler
         bool ExternalPresent()
         {
             var present = Devices.PresentKeyboards();
-            return present.Any(d => !IsTarget(d.HardwareId, present) && IsLearned(d.HardwareId));
+            var filtered = FilteredHardwareIds();
+            return present.Any(d => !IsTarget(d.HardwareId, present, filtered)
+                && (!d.Internal || forceOff.Contains(d.HardwareId))
+                && IsLearned(d.HardwareId));
         }
 
         internal void CheckExternal()
@@ -417,12 +433,17 @@ namespace KeyboardToggler
         string DetectedKeyboards()
         {
             var present = Devices.PresentKeyboards();
+            var filtered = FilteredHardwareIds();
             var sb = new StringBuilder();
             sb.AppendLine("Connected keyboards:");
             foreach (var d in present)
+            {
+                bool target = IsTarget(d.HardwareId, present, filtered);
+                bool externalLearned = !target && (!d.Internal || forceOff.Contains(d.HardwareId)) && IsLearned(d.HardwareId);
                 sb.AppendLine(string.Format("  {0} {1}{2}\r\n      {3}",
-                    IsTarget(d.HardwareId, present) ? "[laptop keyboard]" : IsLearned(d.HardwareId) ? "[your external keyboard]" : "[external]",
+                    target ? "[laptop keyboard]" : externalLearned ? "[your external keyboard]" : "[external]",
                     d.Name, d.Internal ? " (internal)" : "", d.HardwareId));
+            }
             sb.AppendLine();
             sb.AppendLine("Keyboards in the Interception driver:");
             if (blocker == null) sb.AppendLine("  (the Interception driver is not available)");

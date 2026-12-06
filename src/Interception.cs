@@ -6,24 +6,151 @@ using System.Threading;
 
 namespace KeyboardToggler
 {
-    // P/Invoke for interception.dll (https://github.com/oblitum/Interception, LGPL).
-    static class Ic
+    // Direct Win32 I/O client for the Interception keyboard filter driver (keyboard.sys).
+    // Opens only \\.\interception00..09 so mouse.sys does not need to attach to any mouse.
+    sealed class KeyboardDriver : IDisposable
     {
         public const int MaxKeyboard = 10;
         public const ushort FilterNone = 0x0000, FilterAll = 0xFFFF;
         public const ushort KeyUp = 0x01, KeyE0 = 0x02, KeyE1 = 0x04;
 
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        public delegate int Predicate(int device);
+        // CTL_CODE(FILE_DEVICE_UNKNOWN (0x22), func, METHOD_BUFFERED (0), FILE_ANY_ACCESS (0))
+        const uint IoctlSetFilter     = 0x00222010; // 0x804
+        const uint IoctlSetEvent      = 0x00222040; // 0x810
+        const uint IoctlWrite         = 0x00222080; // 0x820
+        const uint IoctlRead          = 0x00222100; // 0x840
+        const uint IoctlGetHardwareId = 0x00222200; // 0x880
 
-        const string Dll = "interception.dll";
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr interception_create_context();
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void interception_destroy_context(IntPtr ctx);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void interception_set_filter(IntPtr ctx, Predicate p, ushort filter);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int interception_wait_with_timeout(IntPtr ctx, uint ms);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int interception_receive(IntPtr ctx, int dev, byte[] stroke, uint n);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int interception_send(IntPtr ctx, int dev, byte[] stroke, uint n);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint interception_get_hardware_id(IntPtr ctx, int dev, byte[] buf, uint size);
+        const uint GenericRead = 0x80000000;
+        const uint OpenExisting = 3;
+        static readonly IntPtr InvalidHandle = new IntPtr(-1);
+        static readonly uint KeyDataSize = (uint)Marshal.SizeOf(typeof(KeyInputData));
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KeyInputData // ntddkbd.h KEYBOARD_INPUT_DATA (12 bytes)
+        {
+            public ushort UnitId;
+            public ushort MakeCode;
+            public ushort Flags;
+            public ushort Reserved;
+            public uint ExtraInformation;
+        }
+
+        readonly IntPtr[] devices = new IntPtr[MaxKeyboard];
+        readonly IntPtr[] events = new IntPtr[MaxKeyboard];
+        bool disposed;
+
+        KeyboardDriver() { }
+
+        public static KeyboardDriver Open()
+        {
+            var drv = new KeyboardDriver();
+            for (int i = 0; i < MaxKeyboard; i++) drv.devices[i] = InvalidHandle;
+            try
+            {
+                for (int i = 0; i < MaxKeyboard; i++)
+                {
+                    IntPtr h = CreateFileA(@"\\.\interception" + i.ToString("00"), GenericRead, 0, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+                    if (h == InvalidHandle) { drv.Dispose(); return null; }
+                    drv.devices[i] = h;
+
+                    IntPtr ev = CreateEventW(IntPtr.Zero, true, false, IntPtr.Zero);
+                    if (ev == IntPtr.Zero) { drv.Dispose(); return null; }
+                    drv.events[i] = ev;
+
+                    uint ret;
+                    var padded = new[] { ev, IntPtr.Zero };
+                    if (!DeviceIoControl(h, IoctlSetEvent, padded, (uint)(IntPtr.Size * 2), IntPtr.Zero, 0, out ret, IntPtr.Zero))
+                    {
+                        drv.Dispose();
+                        return null;
+                    }
+                }
+                return drv;
+            }
+            catch
+            {
+                drv.Dispose();
+                return null;
+            }
+        }
+
+        public void SetFilter(Func<int, bool> predicate, ushort filter)
+        {
+            for (int d = 1; d <= MaxKeyboard; d++)
+            {
+                if (!predicate(d)) continue;
+                ushort f = filter;
+                uint ret;
+                DeviceIoControl(devices[d - 1], IoctlSetFilter, ref f, sizeof(ushort), IntPtr.Zero, 0, out ret, IntPtr.Zero);
+            }
+        }
+
+        public int Wait(uint ms)
+        {
+            uint k = WaitForMultipleObjects((uint)MaxKeyboard, events, false, ms);
+            return k < MaxKeyboard ? (int)k + 1 : 0;
+        }
+
+        public bool Receive(int dev, out KeyInputData data)
+        {
+            data = default(KeyInputData);
+            if (dev < 1 || dev > MaxKeyboard) return false;
+            uint ret;
+            return DeviceIoControl(devices[dev - 1], IoctlRead, IntPtr.Zero, 0, out data, KeyDataSize, out ret, IntPtr.Zero) && ret >= KeyDataSize;
+        }
+
+        public void Send(int dev, ref KeyInputData data)
+        {
+            if (dev < 1 || dev > MaxKeyboard) return;
+            uint ret;
+            DeviceIoControl(devices[dev - 1], IoctlWrite, ref data, KeyDataSize, IntPtr.Zero, 0, out ret, IntPtr.Zero);
+        }
+
+        public uint GetHardwareId(int dev, byte[] buf)
+        {
+            if (dev < 1 || dev > MaxKeyboard) return 0;
+            uint ret;
+            return DeviceIoControl(devices[dev - 1], IoctlGetHardwareId, IntPtr.Zero, 0, buf, (uint)buf.Length, out ret, IntPtr.Zero) ? ret : 0;
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            for (int i = 0; i < MaxKeyboard; i++)
+            {
+                if (devices[i] != IntPtr.Zero && devices[i] != InvalidHandle) { CloseHandle(devices[i]); devices[i] = InvalidHandle; }
+                if (events[i] != IntPtr.Zero) { CloseHandle(events[i]); events[i] = IntPtr.Zero; }
+            }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
+        static extern IntPtr CreateFileA(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr CreateEventW(IntPtr sa, bool manualReset, bool initialState, IntPtr name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr dev, uint code, ref ushort inVal, uint inSize, IntPtr outBuf, uint outSize, out uint returned, IntPtr ov);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr dev, uint code, IntPtr[] inBuf, uint inSize, IntPtr outBuf, uint outSize, out uint returned, IntPtr ov);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr dev, uint code, IntPtr inBuf, uint inSize, byte[] outBuf, uint outSize, out uint returned, IntPtr ov);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr dev, uint code, IntPtr inBuf, uint inSize, out KeyInputData outData, uint outSize, out uint returned, IntPtr ov);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr dev, uint code, ref KeyInputData inData, uint inSize, IntPtr outBuf, uint outSize, out uint returned, IntPtr ov);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool waitAll, uint ms);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr h);
     }
 
     // Blocker deactivates only the laptop keyboard. The Interception driver sends the strokes of only that
@@ -32,11 +159,10 @@ namespace KeyboardToggler
     // the driver sends all strokes directly to Windows again.
     sealed class Blocker : IDisposable
     {
-        IntPtr ctx;
+        KeyboardDriver drv;
         Thread thread;
         volatile bool running;
         readonly HashSet<int> builtIn = new HashSet<int>();
-        readonly Ic.Predicate isBuiltIn, anyKeyboard;
         KeyGate keys;
         volatile Hotkey hotkey = Hotkey.Default;
 
@@ -46,11 +172,9 @@ namespace KeyboardToggler
 
         public Blocker()
         {
-            ctx = Ic.interception_create_context();
-            if (ctx == IntPtr.Zero)
+            drv = KeyboardDriver.Open();
+            if (drv == null)
                 throw new InvalidOperationException("The Interception driver is not available. Install Keyboard Toggler again. Then start Windows again.");
-            isBuiltIn = d => builtIn.Contains(d) ? 1 : 0;
-            anyKeyboard = d => d >= 1 && d <= Ic.MaxKeyboard ? 1 : 0;
         }
 
         // Use this method when Windows gives no data about a keyboard. It gives true for the usual hardware IDs of a PS/2 laptop keyboard.
@@ -65,9 +189,9 @@ namespace KeyboardToggler
         {
             var result = new Dictionary<int, string>();
             var buf = new byte[2048];
-            for (int d = 1; d <= Ic.MaxKeyboard; d++)
+            for (int d = 1; d <= KeyboardDriver.MaxKeyboard; d++)
             {
-                uint n = Ic.interception_get_hardware_id(ctx, d, buf, (uint)buf.Length);
+                uint n = drv.GetHardwareId(d, buf);
                 if (n == 0 || n > buf.Length) continue;
                 result[d] = Encoding.Unicode.GetString(buf, 0, (int)n).Split('\0')[0];
             }
@@ -88,7 +212,7 @@ namespace KeyboardToggler
             if (held.Count > 0) Log.Write("keys that you held down when Keyboard Toggler deactivated the laptop keyboard: " + KeyGate.Names(held.Values));
             keys = new KeyGate(held, vk => (Native.GetAsyncKeyState(vk) & 0x8000) != 0, Log.Write);
             running = true;
-            Ic.interception_set_filter(ctx, isBuiltIn, Ic.FilterAll);
+            drv.SetFilter(d => builtIn.Contains(d), KeyboardDriver.FilterAll);
             thread = new Thread(Loop) { IsBackground = true, Name = "Blocker", Priority = ThreadPriority.AboveNormal };
             thread.Start();
             return builtIn.Count;
@@ -97,7 +221,7 @@ namespace KeyboardToggler
         public void Stop()
         {
             if (!running) return;
-            Ic.interception_set_filter(ctx, anyKeyboard, Ic.FilterNone);
+            drv.SetFilter(d => true, KeyboardDriver.FilterNone);
             running = false;
             if (thread != null) thread.Join(1000);
             thread = null;
@@ -105,15 +229,15 @@ namespace KeyboardToggler
 
         void Loop()
         {
-            var stroke = new byte[20];
             while (running)
             {
-                int dev = Ic.interception_wait_with_timeout(ctx, 250);
-                if (dev <= 0 || Ic.interception_receive(ctx, dev, stroke, 1) <= 0) continue;
+                int dev = drv.Wait(250);
+                KeyboardDriver.KeyInputData stroke;
+                if (dev <= 0 || !drv.Receive(dev, out stroke)) continue;
                 bool shortcut = false;
                 if (!running || !builtIn.Contains(dev)
-                    || keys.Handle(BitConverter.ToUInt16(stroke, 0), BitConverter.ToUInt16(stroke, 2), hotkey, out shortcut))
-                    Ic.interception_send(ctx, dev, stroke, 1);
+                    || keys.Handle(stroke.MakeCode, stroke.Flags, hotkey, out shortcut))
+                    drv.Send(dev, ref stroke);
                 if (shortcut)
                 {
                     var h = HotkeyPressed;
@@ -125,7 +249,7 @@ namespace KeyboardToggler
         public void Dispose()
         {
             Stop();
-            if (ctx != IntPtr.Zero) { Ic.interception_destroy_context(ctx); ctx = IntPtr.Zero; }
+            if (drv != null) { drv.Dispose(); drv = null; }
         }
     }
 
@@ -172,7 +296,7 @@ namespace KeyboardToggler
         public bool Handle(ushort code, ushort state, Hotkey hk, out bool shortcut)
         {
             shortcut = false;
-            bool down = (state & Ic.KeyUp) == 0, e0 = (state & Ic.KeyE0) != 0, e1 = (state & Ic.KeyE1) != 0;
+            bool down = (state & KeyboardDriver.KeyUp) == 0, e0 = (state & KeyboardDriver.KeyE0) != 0, e1 = (state & KeyboardDriver.KeyE1) != 0;
             int id = code | (e0 ? 0x100 : 0), vk = 0;
             bool pass = false;
 
